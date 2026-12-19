@@ -104,17 +104,60 @@ export function abytes(value, length, title = '') {
         throw new TypeError(message);
     throw new RangeError(message);
 }
+// Brand check via the built-in tag: plain, null-prototype, class-instance, cross-realm and Proxy
+// objects all report "[object Object]"; exotic built-ins (Date, Map, RegExp, Error, Promise, boxed
+// primitives, ArrayBuffer, typed arrays, arguments...) report their own tag and are rejected
+// instead of being silently treated as an empty options object.
 const aobject = (value, label) => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value))
+    if (value === null ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        ArrayBuffer.isView(value) ||
+        Object.prototype.toString.call(value) !== '[object Object]')
         throw new TypeError(label === 'object'
             ? 'expected valid options object'
-            : `"${label}" expected object, got type=${typeof value}`);
+            : `"${label}" expected object, got ${value === null ? 'null' : 'type=' + typeof value}`);
 };
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+/**
+ * Reads one known option key from a user options object.
+ * Own properties (data or getters) win. A value inherited from exactly `Object.prototype` is
+ * treated as absent, so prototype pollution is never consumed; any other inherited value
+ * (`Object.create(defaults)`, class prototype getters, polluted intermediate prototypes) throws.
+ * Prototypes themselves do not matter otherwise: class instances, null-prototype and
+ * cross-realm objects are accepted.
+ * @param opts - Options object, already checked to be an object.
+ * @param key - Known option key.
+ * @returns Own option value, or `undefined` when the key is absent.
+ * @throws If the key is only inherited from a non-`Object.prototype` object. {@link TypeError}
+ * @example
+ * Read an own option and ignore a missing one.
+ * ```ts
+ * import { _getOwnOption } from '@noble/ciphers/utils.js';
+ * _getOwnOption({ rounds: 8 }, 'rounds');
+ * _getOwnOption({}, 'rounds');
+ * ```
+ */
+export function _getOwnOption(opts, key) {
+    if (hasOwn(opts, key))
+        return opts[key];
+    if (!(key in opts))
+        return undefined;
+    for (let p = Object.getPrototypeOf(opts); p !== null; p = Object.getPrototypeOf(p)) {
+        if (!hasOwn(p, key))
+            continue;
+        if (p === Object.prototype)
+            return undefined; // pollution: ignore
+        throw new TypeError(`"${key}" option must be an own property`);
+    }
+    return undefined;
+}
 /**
  * Asserts a hash- or MAC-like instance has not been destroyed or finished.
  * @param instance - Stateful instance to validate.
  * @param checkFinished - Whether to reject finished instances.
  * When `false`, only `destroyed` is checked.
+ * @throws If `checkFinished` is not a boolean. {@link TypeError}
  * @throws If the hash instance has already been destroyed or finalized. {@link Error}
  * @example
  * Guards against calling `update()` or `digest()` on a finished hash.
@@ -126,6 +169,9 @@ const aobject = (value, label) => {
 export function aexists(instance, checkFinished = true) {
     // Runs on every update()/digestInto(); the flags are library-owned booleans, so only their
     // truthiness is checked - re-validating their type per call was pure hot-path overhead.
+    // `checkFinished` is caller-provided, so it must still be a real boolean.
+    if (checkFinished !== true && checkFinished !== false)
+        throw new TypeError('"checkFinished" expected boolean, got type=' + typeof checkFinished);
     if (instance.destroyed)
         throw new Error('hash was destroyed');
     if (checkFinished && instance.finished)
@@ -327,12 +373,19 @@ export function bytesToHex(bytes) {
     // @ts-ignore
     if (hasHexBuiltin)
         return bytes.toHex();
-    // pre-caching improves the speed 6x
+    // `hex += hexes[byte]` per byte would keep millions of tiny string pieces alive for large
+    // inputs. Joining 4096 bytes at a time adds one flat string per batch instead.
+    // for-of (not an index loop) throws TypeError on detached buffers instead of returning ''.
+    const batch = [];
     let hex = '';
-    for (let i = 0; i < bytes.length; i++) {
-        hex += hexes[bytes[i]];
+    for (const byte of bytes) {
+        batch.push(hexes[byte]);
+        if (batch.length === 4096) {
+            hex += batch.join('');
+            batch.length = 0;
+        }
     }
-    return hex;
+    return hex + batch.join('');
 }
 // Strict ASCII nibble parser: non-ASCII hex lookalikes are rejected as undefined.
 // ASCII codes: '0'..'9' = 48..57, 'A'..'F' = 65..70, 'a'..'f' = 97..102.
@@ -525,7 +578,7 @@ export function overlapBytes(a, b) {
  * we start processing it, so this is not supported by forward-processing ciphers.
  * @param input - Input bytes.
  * @param output - Output bytes.
- * @throws If the output view would overwrite unread input bytes. {@link Error}
+ * @throws If the output view would overwrite unread input bytes. {@link RangeError}
  * @example
  * Rejects an in-place layout that would overwrite unread input bytes.
  *
@@ -538,7 +591,7 @@ export function complexOverlapBytes(input, output) {
     // This is very cursed. It works somehow, but I'm completely unsure,
     // reasoning about overlapping aligned windows is very hard.
     if (overlapBytes(input, output) && input.byteOffset < output.byteOffset)
-        throw new Error('complex overlap of input and output is not supported');
+        throw new RangeError('complex overlap of input and output is not supported');
 }
 /**
  * Copies several Uint8Arrays into one.
@@ -576,7 +629,10 @@ export function concatBytes(...arrays) {
  * object-shaped, since "plain object" checks reject valid proxy/cross-realm containers.
  * The merge mutates `defaults` in place and returns the same object, so direct callers
  * should pass a fresh defaults object unless they intentionally want shared state updated.
- * @throws If options are missing or not an object. {@link Error}
+ * Every key of `defaults` is read with {@link _getOwnOption}; callers must list all known option
+ * keys in `defaults` (with an `undefined` value for options without a default).
+ * @throws If options are missing or not an object, contain an own `__proto__` key, or a known
+ * option is inherited from a prototype other than `Object.prototype`. {@link TypeError}
  * @example
  * Applies user overrides to the default cipher options.
  *
@@ -587,9 +643,24 @@ export function concatBytes(...arrays) {
 export function checkOpts(defaults, opts) {
     aobject(defaults, 'defaults');
     aobject(opts, 'opts');
-    // Mutates defaults by design. __proto__ follows Object.assign semantics here and can only
-    // affect this local option object; callers already control this low-level options surface.
-    const merged = Object.assign(defaults, opts);
+    // Assigning an own "__proto__" key would hit the legacy prototype setter on `defaults` and let
+    // inherited option values be injected into the merged object.
+    if (hasOwn(opts, '__proto__'))
+        throw new TypeError('"opts.__proto__" is not allowed');
+    // Mutates defaults by design. Known keys (the defaults' own keys) are read through
+    // _getOwnOption: own values win, Object.prototype pollution is ignored (the default stays an
+    // own property of `defaults`, so it is never read from the prototype), and values inherited
+    // from any other prototype throw. Unknown own enumerable keys are copied as before.
+    const merged = defaults;
+    const known = Object.keys(defaults);
+    for (const k of known) {
+        const v = _getOwnOption(opts, k);
+        if (hasOwn(opts, k))
+            merged[k] = v;
+    }
+    for (const k of Object.keys(opts))
+        if (!hasOwn(defaults, k))
+            merged[k] = opts[k];
     return merged;
 }
 /**
@@ -636,6 +707,33 @@ export function wrapMacConstructor(keyLen, macCons, fromMsg) {
     return macC;
 }
 /**
+ * Rejects byte arguments that a cipher constructor would otherwise leave unauthenticated.
+ * @param args - Constructor arguments to inspect.
+ * @param withAAD - Whether the constructor accepts a single AAD argument.
+ * @param start - Index of the first unused argument.
+ * @throws If any unused argument is a byte array. {@link TypeError}
+ * @example
+ * Check for unexpected AAD after the nonce of a stream cipher.
+ * ```ts
+ * import { _checkExtraAAD } from '@noble/ciphers/utils.js';
+ * const nonce = new Uint8Array(12);
+ * _checkExtraAAD([nonce], false, 1);
+ * ```
+ */
+export function _checkExtraAAD(args, withAAD, start = 0) {
+    for (let i = start; i < args.length; i++) {
+        if (isBytes(args[i]))
+            throw new TypeError(withAAD ? 'AAD expected as a single argument' : 'AAD not supported');
+    }
+}
+export function _consumeEncryption(consumed) {
+    if (!consumed)
+        return true;
+    const error = new Error('cannot encrypt() twice with same key + nonce');
+    Object.defineProperty(error, 'code', { value: 'ERR_CIPHER_ENCRYPT_TWICE' });
+    throw error;
+}
+/**
  * Wraps a cipher: validates args, ensures encrypt() can only be called once.
  * Used internally by the exported cipher constructors.
  * Output-buffer support is inferred from the wrapped `encrypt` / `decrypt`
@@ -655,16 +753,17 @@ export const wrapCipher = (params, constructor) => {
         if (params.nonceLength !== undefined) {
             const nonce = args[0];
             abytes(nonce, params.varSizeNonce ? undefined : params.nonceLength, 'nonce');
+            // Own the nonce: a borrowed one would let `c1 = gcm(k, n); n[11]++; c2 = gcm(k, n)` encrypt
+            // both instances under the bumped nonce (nonce reuse), and a later buffer resize would
+            // bypass the length checks above. Key and AAD stay borrowed (no reuse risk).
+            args[0] = copyBytes(nonce);
         }
         // Keep tag length available for decrypt-size checks after constructor validation.
         const tagl = params.tagLength;
         const aadStart = params.nonceLength !== undefined ? 1 : 0;
         // No-AAD constructors otherwise silently ignore byte args meant as AAD.
-        if (!params.withAAD) {
-            for (let i = aadStart; i < args.length; i++)
-                if (isBytes(args[i]))
-                    throw new Error('AAD not supported');
-        }
+        if (!params.withAAD)
+            _checkExtraAAD(args, false, aadStart);
         // Validate the first AAD slot early; rest-arg AAD constructors validate the tail themselves.
         if (params.withAAD && args[aadStart] !== undefined)
             abytes(args[aadStart], undefined, 'AAD');
@@ -672,18 +771,16 @@ export const wrapCipher = (params, constructor) => {
         const checkOutput = (fnLength, output) => {
             if (output !== undefined) {
                 if (fnLength !== 2)
-                    throw new Error('cipher output not supported');
+                    throw new TypeError('cipher output not supported');
                 abytes(output, undefined, 'output');
             }
         };
         // Create wrapped cipher with validation and single-use encryption
-        let called = false;
+        let consumed = false;
         const wrCipher = {
             encrypt(data, output) {
-                if (called)
-                    throw new Error('cannot encrypt() twice with same key + nonce');
                 // Any encrypt attempt consumes the instance, even if validation rejects below.
-                called = true;
+                consumed = _consumeEncryption(consumed);
                 abytes(data, undefined, 'data');
                 checkOutput(cipher.encrypt.length, output);
                 return cipher.encrypt(data, output);
@@ -719,6 +816,8 @@ export const wrapCipher = (params, constructor) => {
  * ```
  */
 export function getOutput(expectedLength, out, onlyAligned = true) {
+    anumber(expectedLength, 'expectedLength');
+    abool(onlyAligned, 'onlyAligned');
     if (out === undefined)
         return new Uint8Array(expectedLength);
     // Keep Buffer/cross-realm Uint8Array support here instead of trusting a shape-compatible object.
@@ -746,14 +845,28 @@ export function getOutput(expectedLength, out, onlyAligned = true) {
  * ```
  */
 export function u64Lengths(dataLength, aadLength, isLE) {
-    // Reject coercible non-number lengths like '10' and true before BigInt(...) accepts them.
+    // Reject coercible non-number lengths like '10' and true before encoding.
     anumber(dataLength);
     anumber(aadLength);
     abool(isLE);
     const num = new Uint8Array(16);
     const view = createView(num);
-    view.setBigUint64(0, BigInt(aadLength), isLE);
-    view.setBigUint64(8, BigInt(dataLength), isLE);
+    const alo = aadLength >>> 0;
+    const ahi = Math.floor(aadLength / 0x100000000);
+    const dlo = dataLength >>> 0;
+    const dhi = Math.floor(dataLength / 0x100000000);
+    if (isLE) {
+        view.setUint32(0, alo, true);
+        view.setUint32(4, ahi, true);
+        view.setUint32(8, dlo, true);
+        view.setUint32(12, dhi, true);
+    }
+    else {
+        view.setUint32(0, ahi, false);
+        view.setUint32(4, alo, false);
+        view.setUint32(8, dhi, false);
+        view.setUint32(12, dlo, false);
+    }
     return num;
 }
 /**
@@ -783,9 +896,12 @@ export function isAligned32(bytes) {
  * ```
  */
 export function copyBytes(bytes) {
-    // `Uint8Array.from(...)` would also accept arrays / other typed arrays. Keep this helper strict
-    // because callers use it at byte-validation boundaries before mutating the detached copy.
-    return Uint8Array.from(abytes(bytes));
+    // Validate strictly and copy via `new Uint8Array(len)` + `.set(...)` so callers get a fresh
+    // `ArrayBuffer`-backed Uint8Array (including for Node `Buffer`) without `Uint8Array.from` overhead.
+    abytes(bytes);
+    const res = new Uint8Array(bytes.length);
+    res.set(bytes);
+    return res;
 }
 /**
  * Cryptographically secure PRNG backed by `crypto.getRandomValues`.
@@ -869,8 +985,10 @@ export function managedNonce(fn, randomBytes_ = randomBytes) {
     // - we create new u8a anyway (concatBytes)
     // - previously we passed all args to cipher, but that was mistake!
     const res = ((key, ...args) => ({
-        encrypt(plaintext) {
+        encrypt(plaintext, output = undefined) {
             abytes(plaintext, undefined, 'data');
+            if (output !== undefined)
+                throw new TypeError('cipher output not supported');
             const nonce = randomBytes_(nonceLength);
             const encrypted = fn(key, nonce, ...args).encrypt(plaintext);
             // @ts-ignore
@@ -878,8 +996,10 @@ export function managedNonce(fn, randomBytes_ = randomBytes) {
                 return encrypted.then((ct) => addNonce(nonce, ct, plaintext));
             return addNonce(nonce, encrypted, plaintext);
         },
-        decrypt(ciphertext) {
+        decrypt(ciphertext, output = undefined) {
             abytes(ciphertext, undefined, 'data');
+            if (output !== undefined)
+                throw new TypeError('cipher output not supported');
             const nonce = ciphertext.subarray(0, nonceLength);
             const decrypted = ciphertext.subarray(nonceLength);
             return fn(key, nonce, ...args).decrypt(decrypted);

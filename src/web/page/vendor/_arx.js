@@ -38,18 +38,13 @@ See {@link https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha#appendi
 
  * @module
  */
-import { abool, abytes, anumber, checkOpts, clean, complexOverlapBytes, copyBytes, getOutput, isAligned32, isLE, randomBytes, swap32IfBE, u32, } from "./utils.js";
-// Replaces `TextEncoder` for ASCII literals, which is enough for sigma constants.
-// Non-ASCII input would not match UTF-8 `TextEncoder` output.
-const encodeStr = (str) => Uint8Array.from(str.split(''), (c) => c.charCodeAt(0));
-// Raw `createCipher(...)` exports consume these native-endian `u32(...)` views directly.
-// Public `wrapCipher(...)` APIs reject non-little-endian platforms before reaching this path.
-// RFC 8439 §2.3 / RFC 7539 §2.3 only define the 256-bit-key constants; this 16-byte sigma is
-// kept for legacy allowShortKeys Salsa/ChaCha variants.
-const sigma16_32 = /* @__PURE__ */ (() => swap32IfBE(u32(encodeStr('expand 16-byte k'))))();
+import { abool, abytes, anumber, checkOpts, clean, complexOverlapBytes, copyBytes, getOutput, isAligned32, isBytes, isLE, overlapBytes, randomBytes, swap32IfBE, u32, } from './utils.js';
+// RFC 8439 §2.3 / RFC 7539 §2.3 only define the 256-bit-key constants; this 16-byte sigma
+// (`expand 16-byte k`) is kept for legacy allowShortKeys Salsa/ChaCha variants.
+const sigma16_32 = /* @__PURE__ */ Uint32Array.of(0x61707865, 0x3120646e, 0x79622d36, 0x6b206574);
 // RFC 8439 §2.3 / RFC 7539 §2.3 define words 0-3 as
 // `0x61707865 0x3320646e 0x79622d32 0x6b206574`, i.e. `expand 32-byte k`.
-const sigma32_32 = /* @__PURE__ */ (() => swap32IfBE(u32(encodeStr('expand 32-byte k'))))();
+const sigma32_32 = /* @__PURE__ */ Uint32Array.of(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574);
 /**
  * Rotates a 32-bit word left.
  * @param a - Input word.
@@ -81,7 +76,7 @@ const BLOCK_LEN32 = 16;
 // path, even a 32-bit boundary would take 2^32 blocks * 64 bytes = 256 GiB, which is practically
 // unreachable for normal JS callers; advanced users who pass `counter` explicitly can implement
 // whatever wider carry / wrap policy they need on top.
-const MAX_COUNTER = /* @__PURE__ */ (() => 2 ** 32 - 1)();
+const MAX_COUNTER = 0xffffffff;
 const U32_EMPTY = /* @__PURE__ */ Uint32Array.of();
 function runCipher(core, sigma, key, nonce, data, output, counter, rounds) {
     const len = data.length;
@@ -93,24 +88,11 @@ function runCipher(core, sigma, key, nonce, data, output, counter, rounds) {
     const o32 = isAligned ? u32(output) : U32_EMPTY;
     // RFC 8439 §2.4.1 / RFC 7539 §2.4.1 allow XORing one keystream block at a time and
     // truncating the final partial block instead of materializing the whole keystream.
-    if (!isLE) {
-        for (let pos = 0; pos < len; counter++) {
-            core(sigma, key, nonce, b32, counter, rounds);
-            // RFC 8439 §2.4 / RFC 7539 §2.4 serialize keystream words in little-endian order.
-            swap32IfBE(b32);
-            if (counter >= MAX_COUNTER)
-                throw new Error('arx: counter overflow');
-            const take = Math.min(BLOCK_LEN, len - pos);
-            for (let j = 0, posj; j < take; j++) {
-                posj = pos + j;
-                output[posj] = data[posj] ^ block[j];
-            }
-            pos += take;
-        }
-        return;
-    }
     for (let pos = 0; pos < len; counter++) {
         core(sigma, key, nonce, b32, counter, rounds);
+        // RFC 8439 §2.4 / RFC 7539 §2.4 serialize keystream words in little-endian order.
+        if (!isLE)
+            swap32IfBE(b32);
         // See MAX_COUNTER policy note above: never silently wrap the shared public counter.
         if (counter >= MAX_COUNTER)
             throw new Error('arx: counter overflow');
@@ -118,8 +100,6 @@ function runCipher(core, sigma, key, nonce, data, output, counter, rounds) {
         // aligned to 4 bytes
         if (isAligned && take === BLOCK_LEN) {
             const pos32 = pos / 4;
-            if (pos % 4 !== 0)
-                throw new Error('arx: invalid block position');
             for (let j = 0, posj; j < BLOCK_LEN32; j++) {
                 posj = pos32 + j;
                 o32[posj] = d32[posj] ^ b32[j];
@@ -135,21 +115,10 @@ function runCipher(core, sigma, key, nonce, data, output, counter, rounds) {
     }
 }
 /**
- * Creates an ARX stream cipher from a 32-bit core permutation.
- * Used internally to build the exported Salsa and ChaCha stream ciphers.
- * @param core - Core function that fills one keystream block.
- * @param opts - Cipher layout and nonce-extension options. See {@link CipherOpts}.
- * @returns Stream cipher function over byte arrays.
- * @throws If the core callback, key size, counter, or output sizing is invalid. {@link Error}
+ * Internal cipher factory with positional parameters for built-in Salsa/ChaCha variants,
+ * avoiding `checkOpts` overhead when options are static internal literals.
  */
-export function createCipher(core, opts) {
-    const { allowShortKeys, extendNonceFn, counterLength, counterRight, rounds } = checkOpts({ allowShortKeys: false, counterLength: 8, counterRight: false, rounds: 20 }, opts);
-    if (typeof core !== 'function')
-        throw new Error('core must be a function');
-    anumber(counterLength);
-    anumber(rounds);
-    abool(counterRight);
-    abool(allowShortKeys);
+export function _createCipher(core, allowShortKeys = false, extendNonceFn, counterLength = 8, counterRight = false, rounds = 20) {
     return (key, nonce, data, output, counter = 0) => {
         abytes(key, undefined, 'key');
         abytes(nonce, undefined, 'nonce');
@@ -187,8 +156,7 @@ export function createCipher(core, opts) {
         }
         else {
             abytes(key, 32, 'arx key');
-            throw new Error('invalid key size');
-            // throw new Error(`"arx key" expected Uint8Array of length 32, got length=${l}`);
+            return output;
         }
         // Nonce
         // salsa20:      8   (8-byte counter)
@@ -196,9 +164,9 @@ export function createCipher(core, opts) {
         // chacha20:     12  (4-byte counter)
         // xsalsa20:     24  (16 -> hsalsa,  8 -> old nonce)
         // xchacha20:    24  (16 -> hchacha, 8 -> old nonce)
-        // Copy before taking u32(...) views on misaligned inputs, and on big-endian so later
-        // swap32IfBE(...) never mutates caller nonce bytes in place.
-        if (!isLE || !isAligned32(nonce))
+        // The core reads the nonce for every block. Keep those words aligned and independent
+        // of writes to an overlapping output or byte swaps on big-endian platforms.
+        if (!isLE || !isAligned32(nonce) || (hasOutput && overlapBytes(nonce, output)))
             toClean.push((nonce = copyBytes(nonce)));
         let k32 = u32(k);
         // hsalsa & hchacha: handle extended nonce
@@ -242,6 +210,59 @@ export function createCipher(core, opts) {
         }
     };
 }
+/**
+ * Creates an ARX stream cipher from a 32-bit core permutation.
+ * Used internally to build the exported Salsa and ChaCha stream ciphers.
+ * @param core - Core function that fills one keystream block.
+ * @param opts - Cipher layout and nonce-extension options. See {@link CipherOpts}.
+ * @returns Stream cipher function over byte arrays.
+ * @throws If the core callback, key size, counter, or output sizing is invalid. {@link Error}
+ */
+export function createCipher(core, opts) {
+    // Explicit `undefined` means default; any other non-boolean / non-number value is rejected below.
+    // Every known key is listed so checkOpts reads it as an own option and never falls back to a
+    // (possibly polluted) Object.prototype value.
+    const { allowShortKeys = false, extendNonceFn, counterLength = 8, counterRight = false, rounds = 20, } = checkOpts({
+        allowShortKeys: undefined,
+        extendNonceFn: undefined,
+        counterLength: undefined,
+        counterRight: undefined,
+        rounds: undefined,
+    }, opts);
+    if (typeof core !== 'function')
+        throw new Error('core must be a function');
+    if (extendNonceFn !== undefined && typeof extendNonceFn !== 'function')
+        throw new TypeError('"extendNonceFn" expected function, got type=' + typeof extendNonceFn);
+    anumber(counterLength);
+    anumber(rounds);
+    abool(counterRight);
+    abool(allowShortKeys);
+    return _createCipher(core, allowShortKeys, extendNonceFn, counterLength, counterRight, rounds);
+}
+/**
+ * Allocates or validates output before an ARX AEAD writes to it.
+ * @param length - Required workspace length, including any scratch prefix.
+ * @param output - Optional caller-owned destination.
+ * @param key - Key used by the stream cipher.
+ * @param nonce - Nonce used by the stream cipher.
+ * @param AAD - Associated data when authentication reads it after the first write.
+ * @returns The workspace for this operation.
+ * @throws If the destination overlaps an input still in use. {@link RangeError}
+ * @example
+ * Allocate space for a 16-byte ciphertext and a 16-byte tag.
+ * ```ts
+ * import { _getPoly1305Output } from '@noble/ciphers/_arx.js';
+ * const out = _getPoly1305Output(32, undefined, new Uint8Array(32), new Uint8Array(12));
+ * ```
+ */
+export function _getPoly1305Output(length, output, key, nonce, AAD) {
+    const out = getOutput(length, output, false);
+    if (output && (overlapBytes(out, key) || overlapBytes(out, nonce)))
+        throw new RangeError('output overlapping key or nonce is not supported');
+    if (output && AAD && overlapBytes(out, AAD))
+        throw new RangeError('output overlapping AAD is not supported');
+    return out;
+}
 /** Internal class which wraps chacha20 or chacha8 to create CSPRNG. */
 export class _XorStreamPRG {
     blockLen;
@@ -255,7 +276,9 @@ export class _XorStreamPRG {
     ctr;
     cipher;
     destroyed = false;
-    constructor(cipher, blockLen, keyLen, nonceLen, seed) {
+    constructor(cipher, blockLen, keyLen, nonceLen, seed, personalization) {
+        if (isBytes(personalization))
+            throw new TypeError('personalization not supported');
         this.cipher = cipher;
         this.blockLen = blockLen;
         this.keyLen = keyLen;
@@ -281,9 +304,11 @@ export class _XorStreamPRG {
         this.ctr = 0;
         this.pos = this.blockLen;
     }
-    addEntropy(seed) {
+    addEntropy(seed, info) {
         if (this.destroyed)
             throw new Error('cannot use destroyed PRG');
+        if (isBytes(info))
+            throw new TypeError('info not supported');
         // Reject empty entropy before re-keying, otherwise a throwing call would still advance state.
         abytes(seed, undefined, 'seed');
         if (seed.length === 0)
@@ -293,9 +318,11 @@ export class _XorStreamPRG {
         this.state.set(this.randomBytes(this.state.length));
         this.reseed(seed);
     }
-    randomBytes(len) {
+    randomBytes(len, info) {
         if (this.destroyed)
             throw new Error('cannot use destroyed PRG');
+        if (isBytes(info))
+            throw new TypeError('info not supported');
         anumber(len);
         if (len === 0)
             return new Uint8Array(0);
@@ -375,5 +402,8 @@ export class _XorStreamPRG {
  * ```
  */
 export const createPRG = (cipher, blockLen, keyLen, nonceLen) => {
-    return ((seed = randomBytes(32)) => new _XorStreamPRG(cipher, blockLen, keyLen, nonceLen, seed));
+    anumber(blockLen, 'blockLen');
+    anumber(keyLen, 'keyLen');
+    anumber(nonceLen, 'nonceLen');
+    return (seed = randomBytes(32), personalization) => new _XorStreamPRG(cipher, blockLen, keyLen, nonceLen, seed, personalization);
 };
