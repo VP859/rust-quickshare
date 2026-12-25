@@ -92,7 +92,7 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.appcompat:appcompat:1.8.0")
     // IntentCompat / ServiceCompat (share target, foreground service)
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
